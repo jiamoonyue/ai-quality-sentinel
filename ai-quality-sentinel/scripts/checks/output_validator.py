@@ -184,8 +184,7 @@ class LLMOutputVisitor(ast.NodeVisitor):
         if code is None:
             return
         # Detect: response = model.generate(...) or similar LLM call
-        llm_patterns = [r'\.generate\(', r'\.chat\(', r'\.complete\(',
-                        r'openai\.', r'langchain', r'llm\.', r'\.invoke\(']
+        llm_patterns = [r'\.generate\(', r'\.chat\(', r'\.complete\(', r'\.invoke\(']
         if any(re.search(p, code) for p in llm_patterns):
             self.llm_calls_found = True
         # Detect json.loads usage (anywhere in file)

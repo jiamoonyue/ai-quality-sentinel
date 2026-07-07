@@ -69,7 +69,7 @@ def _print_terminal(results: list[CheckResult]) -> None:
 def _write_markdown(results: list[CheckResult], target_path: str) -> str:
     """Write full Markdown report to file."""
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    report_path = Path(target_path) / f"ai-quality-report-{timestamp}.md"
+    report_path = Path.cwd() / f"ai-quality-report-{timestamp}.md"
     score = _compute_score(results)
 
     total_files = sum(
