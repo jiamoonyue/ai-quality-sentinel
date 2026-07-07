@@ -13,6 +13,7 @@ import ast
 import re
 from pathlib import Path
 from . import Finding, CheckResult, Severity
+from .utils import collect_python_files, read_file_safe, parse_ast_safe, extract_ipynb_cells
 
 
 # ── Exception handling visitor ───────────────────────────────────────────────
@@ -24,6 +25,7 @@ class ExceptionHandlingVisitor(ast.NodeVisitor):
         super().__init__()
         self.filename = filename
         self.lines = source_lines
+        self.source = "".join(source_lines)
         self.findings: list[Finding] = []
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler):
@@ -38,7 +40,7 @@ class ExceptionHandlingVisitor(ast.NodeVisitor):
             ))
         # Empty or pass-only except body
         body_code = "".join(
-            ast.get_source_segment("".join(self.lines), stmt) or ""
+            ast.get_source_segment(self.source, stmt) or ""
             for stmt in node.body
         )
         if body_code.strip() in ("", "pass", "...", "None"):
@@ -66,33 +68,24 @@ class InputGuardVisitor(ast.NodeVisitor):
         super().__init__()
         self.filename = filename
         self.lines = source_lines
+        self.source = "".join(source_lines)
         self.findings: list[Finding] = []
         self.checked_paths: set[str] = set()
-        self.read_calls: list[tuple[int, str]] = []  # (line, path_expr)
+        self.read_calls: list[tuple[int, str]] = []
 
-    def visit_Call(self, node: ast.Call):
-        code = ast.get_source_segment("".join(self.lines), node)
-        if code is None:
-            return
-
-        # Division operation check
-        if self._is_division(node) and '/ 0' not in code.replace(" ", ""):
-            if 'eps' not in code and 'epsilon' not in code and '1e' not in code:
+    def visit_BinOp(self, node: ast.BinOp):
+        """Check for unprotected division operations."""
+        if isinstance(node.op, ast.Div):
+            code = ast.get_source_segment(self.source, node)
+            if code and 'eps' not in code and 'epsilon' not in code and '1e' not in code:
                 self.findings.append(Finding(
                     severity=Severity.WARNING,
                     file=self.filename, line=node.lineno,
-                    code_snippet=self._line(node.lineno),
+                    code_snippet=code[:120],
                     message="Division operation without explicit epsilon or zero-guard",
                     suggestion="Add epsilon: `x / (y + 1e-8)` or check: `assert y != 0`"
                 ))
-
         self.generic_visit(node)
-
-    def _is_division(self, node: ast.Call) -> bool:
-        code = ast.get_source_segment("".join(self.lines), node)
-        if code is None:
-            return False
-        return bool(re.search(r'(?<!/)/(?!/)', code)) and 'path' not in code.lower()
 
     def _line(self, lineno: int) -> str:
         if 0 < lineno <= len(self.lines):
@@ -109,6 +102,7 @@ class TrainingSafetyVisitor(ast.NodeVisitor):
         super().__init__()
         self.filename = filename
         self.lines = source_lines
+        self.source = "".join(source_lines)
         self.findings: list[Finding] = []
         self.has_grad_clip = False
         self.has_cuda_check = False
@@ -125,7 +119,7 @@ class TrainingSafetyVisitor(ast.NodeVisitor):
             self.generic_visit(node)
             return
 
-        func_code = ast.get_source_segment("".join(self.lines), node)
+        func_code = ast.get_source_segment(self.source, node)
         if func_code is None:
             return
 
@@ -205,11 +199,14 @@ def check_robustness(project_path: str) -> CheckResult:
     """Scan project for robustness issues."""
     findings: list[Finding] = []
     skipped: list[str] = []
-    py_files = _collect_python_files(project_path)
+    py_files = collect_python_files(project_path)
 
     for filepath in py_files:
         try:
-            source = _read_file_safe(filepath)
+            if filepath.endswith('.ipynb'):
+                source = extract_ipynb_cells(filepath)
+            else:
+                source = read_file_safe(filepath)
             if source is None:
                 skipped.append(f"{filepath} (encoding error)")
                 continue
@@ -220,7 +217,7 @@ def check_robustness(project_path: str) -> CheckResult:
                 findings.extend(_check_empty_data_handling(filepath, source))
                 continue
 
-            tree = _parse_ast_safe(filepath, source_text)
+            tree = parse_ast_safe(filepath, source_text)
             if tree is None:
                 skipped.append(f"{filepath} (syntax error)")
                 findings.extend(_check_empty_data_handling(filepath, source))
@@ -260,38 +257,3 @@ def check_robustness(project_path: str) -> CheckResult:
         findings=findings,
         skipped_files=skipped
     )
-
-
-# ── Helpers ──────────────────────────────────────────────────────────────────
-
-def _collect_python_files(project_path: str) -> list[str]:
-    files = []
-    root = Path(project_path)
-    for ext in ["*.py", "*.ipynb"]:
-        for f in root.rglob(ext):
-            if len(files) >= 1000:
-                break
-            parts = set(f.parts)
-            if parts & {".git", "__pycache__", ".venv", "venv", "env",
-                         "node_modules", ".tox", ".eggs", "checkpoints",
-                         ".ipynb_checkpoints"}:
-                continue
-            files.append(str(f))
-    return files
-
-
-def _read_file_safe(filepath: str) -> list[str] | None:
-    for enc in ["utf-8", "utf-8-sig", "latin-1", "gbk"]:
-        try:
-            with open(filepath, "r", encoding=enc) as f:
-                return f.readlines()
-        except (UnicodeDecodeError, PermissionError):
-            continue
-    return None
-
-
-def _parse_ast_safe(filepath: str, source: str) -> ast.Module | None:
-    try:
-        return ast.parse(source, filename=filepath)
-    except SyntaxError:
-        return None

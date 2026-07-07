@@ -13,6 +13,7 @@ import ast
 import re
 from pathlib import Path
 from . import Finding, CheckResult, Severity
+from .utils import collect_python_files, read_file_safe, parse_ast_safe, extract_ipynb_cells
 
 
 # Known metric function name patterns
@@ -39,6 +40,7 @@ class MetricFunctionVisitor(ast.NodeVisitor):
         super().__init__()
         self.filename = filename
         self.lines = source_lines
+        self.source = "".join(source_lines)
         self.findings: list[Finding] = []
 
     def visit_FunctionDef(self, node: ast.FunctionDef):
@@ -48,12 +50,12 @@ class MetricFunctionVisitor(ast.NodeVisitor):
             self.generic_visit(node)
             return
 
-        func_code = ast.get_source_segment("".join(self.lines), node)
+        func_code = ast.get_source_segment(self.source, node)
         if func_code is None:
             return
 
         # ── Accuracy check ──
-        if re.search(r'accuracy|acc\b', name) and '/ total' in func_code or '/ len' in func_code:
+        if re.search(r'accuracy|acc\b', name) and ('/ total' in func_code or '/ len' in func_code):
             # Check if numerator comes from argmax or direct comparison
             if 'argmax' not in func_code and 'arg_max' not in func_code and 'max(' not in func_code:
                 self.findings.append(Finding(
@@ -106,6 +108,7 @@ class DataLeakVisitor(ast.NodeVisitor):
         super().__init__()
         self.filename = filename
         self.lines = source_lines
+        self.source = "".join(source_lines)
         self.findings: list[Finding] = []
         self.in_val_loop = False
 
@@ -120,7 +123,7 @@ class DataLeakVisitor(ast.NodeVisitor):
         if not self.in_val_loop:
             self.generic_visit(node)
             return
-        code = ast.get_source_segment("".join(self.lines), node)
+        code = ast.get_source_segment(self.source, node)
         if code is None:
             return
         for pat in TRAIN_STAT_PATTERNS:
@@ -146,11 +149,14 @@ def check_metrics(project_path: str) -> CheckResult:
     """Scan project for metric calculation issues and data leakage."""
     findings: list[Finding] = []
     skipped: list[str] = []
-    py_files = _collect_python_files(project_path)
+    py_files = collect_python_files(project_path)
 
     for filepath in py_files:
         try:
-            source = _read_file_safe(filepath)
+            if filepath.endswith('.ipynb'):
+                source = extract_ipynb_cells(filepath)
+            else:
+                source = read_file_safe(filepath)
             if source is None:
                 skipped.append(f"{filepath} (encoding error)")
                 continue
@@ -159,7 +165,7 @@ def check_metrics(project_path: str) -> CheckResult:
             source_text = "".join(source) + "\n"
             lines = source_text.splitlines(keepends=True)
 
-            tree = _parse_ast_safe(filepath, source_text)
+            tree = parse_ast_safe(filepath, source_text)
             if tree is None:
                 skipped.append(f"{filepath} (syntax error)")
                 continue
@@ -187,38 +193,3 @@ def check_metrics(project_path: str) -> CheckResult:
         findings=findings,
         skipped_files=skipped
     )
-
-
-# ── Helpers ──────────────────────────────────────────────────────────────────
-
-def _collect_python_files(project_path: str) -> list[str]:
-    files = []
-    root = Path(project_path)
-    for ext in ["*.py", "*.ipynb"]:
-        for f in root.rglob(ext):
-            if len(files) >= 1000:
-                break
-            parts = set(f.parts)
-            if parts & {".git", "__pycache__", ".venv", "venv", "env",
-                         "node_modules", ".tox", ".eggs", "checkpoints",
-                         ".ipynb_checkpoints"}:
-                continue
-            files.append(str(f))
-    return files
-
-
-def _read_file_safe(filepath: str) -> list[str] | None:
-    for enc in ["utf-8", "utf-8-sig", "latin-1", "gbk"]:
-        try:
-            with open(filepath, "r", encoding=enc) as f:
-                return f.readlines()
-        except (UnicodeDecodeError, PermissionError):
-            continue
-    return None
-
-
-def _parse_ast_safe(filepath: str, source: str) -> ast.Module | None:
-    try:
-        return ast.parse(source, filename=filepath)
-    except SyntaxError:
-        return None

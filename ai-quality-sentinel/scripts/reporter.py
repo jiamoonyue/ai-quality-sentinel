@@ -24,6 +24,8 @@ def _compute_score(results: list[CheckResult]) -> int:
             critical = len([f for f in checker.findings if f.severity == Severity.CRITICAL])
             warning = len([f for f in checker.findings if f.severity == Severity.WARNING])
             score -= (critical * 5 + warning * 2)
+        elif checker.status == "partial":
+            score -= len(checker.findings) * 0.5
         elif checker.status == "skipped":
             score -= 10
     return max(0, min(100, score))

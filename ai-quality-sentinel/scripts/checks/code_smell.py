@@ -4,11 +4,11 @@ and dead code (unused imports, unreachable statements, duplicate blocks)."""
 from __future__ import annotations
 
 import ast
-import os
 import re
 from collections import Counter
 from pathlib import Path
 from . import Finding, CheckResult, Severity
+from .utils import collect_python_files, read_file_safe, parse_ast_safe, extract_ipynb_cells
 
 
 # ── Hardcoded value detection ──────────────────────────────────────────────
@@ -49,12 +49,13 @@ class HardcodeVisitor(ast.NodeVisitor):
         super().__init__()
         self.filename = filename
         self.lines = source_lines
+        self.source = "".join(source_lines)
         self.has_config = has_config_import
         self.findings: list[Finding] = []
         self.magic_number_counts: Counter = Counter()
 
     def visit_Assign(self, node: ast.Assign):
-        code = ast.get_source_segment("".join(self.lines), node)
+        code = ast.get_source_segment(self.source, node)
         if code is None:
             return
         # Check for hardcoded hyperparameters
@@ -142,6 +143,13 @@ class DeadCodeVisitor(ast.NodeVisitor):
         self.defined_names: set[str] = set()
         self.used_names: set[str] = set()
         self.imported_names: dict[str, int] = {}  # name -> line
+        self._parent_stack: list[ast.AST] = []
+
+    def generic_visit(self, node: ast.AST) -> None:
+        """Override to maintain parent stack during AST traversal."""
+        self._parent_stack.append(node)
+        super().generic_visit(node)
+        self._parent_stack.pop()
 
     def visit_Import(self, node: ast.Import):
         for alias in node.names:
@@ -189,9 +197,9 @@ class DeadCodeVisitor(ast.NodeVisitor):
 
     def _check_unreachable(self, node: ast.AST, keyword: str):
         """Find statements after return/raise/break/continue at the same indentation."""
-        parent = getattr(node, '_parent', None)
-        if parent is None:
+        if not self._parent_stack:
             return
+        parent = self._parent_stack[-1]
         # Find the body list containing this node
         for attr in ['body', 'orelse', 'finalbody']:
             body = getattr(parent, attr, None)
@@ -278,11 +286,14 @@ def check_code_smell(project_path: str) -> CheckResult:
     """Scan project for hardcoded values and dead code."""
     findings: list[Finding] = []
     skipped: list[str] = []
-    py_files = _collect_python_files(project_path)
+    py_files = collect_python_files(project_path)
 
     for filepath in py_files:
         try:
-            source = _read_file_safe(filepath)
+            if filepath.endswith('.ipynb'):
+                source = extract_ipynb_cells(filepath)
+            else:
+                source = read_file_safe(filepath)
             if source is None:
                 skipped.append(f"{filepath} (encoding error)")
                 continue
@@ -294,7 +305,7 @@ def check_code_smell(project_path: str) -> CheckResult:
                 findings.extend(_regex_scan_smell(filepath, lines))
                 continue
 
-            tree = _parse_ast_safe(filepath, source_text)
+            tree = parse_ast_safe(filepath, source_text)
             if tree is None:
                 skipped.append(f"{filepath} (syntax error)")
                 findings.extend(_regex_scan_smell(filepath, lines))
@@ -335,39 +346,6 @@ def check_code_smell(project_path: str) -> CheckResult:
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
-
-def _collect_python_files(project_path: str) -> list[str]:
-    files = []
-    root = Path(project_path)
-    for ext in ["*.py", "*.ipynb"]:
-        for f in root.rglob(ext):
-            if len(files) >= 1000:
-                break
-            parts = set(f.parts)
-            if parts & {".git", "__pycache__", ".venv", "venv", "env",
-                         "node_modules", ".tox", ".eggs", "checkpoints",
-                         ".ipynb_checkpoints"}:
-                continue
-            files.append(str(f))
-    return files
-
-
-def _read_file_safe(filepath: str) -> list[str] | None:
-    for enc in ["utf-8", "utf-8-sig", "latin-1", "gbk"]:
-        try:
-            with open(filepath, "r", encoding=enc) as f:
-                return f.readlines()
-        except (UnicodeDecodeError, PermissionError):
-            continue
-    return None
-
-
-def _parse_ast_safe(filepath: str, source: str) -> ast.Module | None:
-    try:
-        return ast.parse(source, filename=filepath)
-    except SyntaxError:
-        return None
-
 
 def _regex_scan_smell(filepath: str, lines: list[str]) -> list[Finding]:
     """Regex fallback for hardcoded values."""

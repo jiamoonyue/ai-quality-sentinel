@@ -10,10 +10,10 @@ Scans Python files for:
 from __future__ import annotations
 
 import ast
-import os
 import re
 from pathlib import Path
 from . import Finding, CheckResult, Severity
+from .utils import collect_python_files, read_file_safe, parse_ast_safe, extract_ipynb_cells
 
 
 # ── AST visitors ────────────────────────────────────────────────────────────
@@ -35,6 +35,7 @@ class TensorOutputVisitor(ast.NodeVisitor):
         super().__init__()
         self.filename = filename
         self.lines = source_lines
+        self.source = "".join(source_lines)
         self.findings: list[Finding] = []
         self.tensor_vars: dict[str, int] = {}  # var_name -> line
         self.has_nan_check: set[str] = set()
@@ -43,7 +44,7 @@ class TensorOutputVisitor(ast.NodeVisitor):
 
     def visit_Assign(self, node: ast.Assign):
         # Check if RHS involves tensor creation or model call
-        rhs_code = ast.get_source_segment("".join(self.lines), node)
+        rhs_code = ast.get_source_segment(self.source, node)
         if rhs_code is None:
             rhs_code = ""
         is_tensor_assign = any(t in rhs_code for t in self.TENSOR_TYPES) or \
@@ -57,7 +58,7 @@ class TensorOutputVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Assert(self, node: ast.Assert):
-        code = ast.get_source_segment("".join(self.lines), node)
+        code = ast.get_source_segment(self.source, node)
         if code is None:
             return
         # shape check
@@ -74,7 +75,7 @@ class TensorOutputVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call):
-        code = ast.get_source_segment("".join(self.lines), node)
+        code = ast.get_source_segment(self.source, node)
         if code is None:
             code = ""
         # NaN check
@@ -93,7 +94,7 @@ class TensorOutputVisitor(ast.NodeVisitor):
         # Track bodies that are inside try blocks
         for stmt in ast.walk(node):
             if isinstance(stmt, ast.Call):
-                code = ast.get_source_segment("".join(self.lines), stmt)
+                code = ast.get_source_segment(self.source, stmt)
                 if code and "json.loads" in code:
                     self.has_value_check.add("__json_parse_guarded__")
         self.generic_visit(node)
@@ -130,7 +131,7 @@ class TensorOutputVisitor(ast.NodeVisitor):
         return self.findings
 
     def _is_model_call(self, node: ast.expr) -> bool:
-        code = ast.get_source_segment("".join(self.lines), node)
+        code = ast.get_source_segment(self.source, node)
         if code is None:
             return False
         patterns = [r'\bmodel\(', r'\bnet\(', r'\.forward\(', r'\.predict\(',
@@ -153,19 +154,17 @@ class TensorOutputVisitor(ast.NodeVisitor):
         return ""
 
     def _is_fed_to_loss(self, var: str) -> bool:
-        full_source = "".join(self.lines)
         for loss_func in self.LOSS_FUNCS:
             pattern = re.escape(loss_func) + r'\s*\([^)]*\b' + re.escape(var) + r'\b'
-            if re.search(pattern, full_source):
+            if re.search(pattern, self.source):
                 return True
         return False
 
     def _is_probability_output(self, var: str) -> bool:
-        full_source = "".join(self.lines)
         prob_indicators = [r'F\.softmax', r'F\.sigmoid', r'torch\.softmax',
                            r'torch\.sigmoid', r'\.softmax\(', r'\.sigmoid\(',
                            r'probs?', r'probabilities?', r'logits']
-        return any(re.search(p, full_source) for p in prob_indicators)
+        return any(re.search(p, self.source) for p in prob_indicators)
 
 
 class LLMOutputVisitor(ast.NodeVisitor):
@@ -175,38 +174,35 @@ class LLMOutputVisitor(ast.NodeVisitor):
         super().__init__()
         self.filename = filename
         self.lines = source_lines
+        self.source = "".join(source_lines)
         self.findings: list[Finding] = []
+        self.llm_calls_found = False
+        self.has_json_parse = False
 
     def visit_Call(self, node: ast.Call):
-        code = ast.get_source_segment("".join(self.lines), node)
+        code = ast.get_source_segment(self.source, node)
         if code is None:
             return
         # Detect: response = model.generate(...) or similar LLM call
         llm_patterns = [r'\.generate\(', r'\.chat\(', r'\.complete\(',
                         r'openai\.', r'langchain', r'llm\.', r'\.invoke\(']
         if any(re.search(p, code) for p in llm_patterns):
-            # Check if json.loads is used anywhere nearby in the function
-            func_node = self._enclosing_function(node)
-            if func_node:
-                func_code = ast.get_source_segment("".join(self.lines), func_node)
-                if func_code and 'json.loads' not in func_code and 'json.load' not in func_code:
-                    # Check if there's a try/except around json parsing
-                    if 'try:' not in func_code.split(code)[1][:500]:
-                        self.findings.append(Finding(
-                            severity=Severity.WARNING,
-                            file=self.filename, line=node.lineno,
-                            code_snippet=self._get_line(node.lineno),
-                            message="LLM text output parsed without json.loads() + try/except guard",
-                            suggestion="Wrap in: try: data = json.loads(response); except json.JSONDecodeError: ..."
-                        ))
+            self.llm_calls_found = True
+        # Detect json.loads usage (anywhere in file)
+        if re.search(r'json\.loads', code):
+            self.has_json_parse = True
         self.generic_visit(node)
 
-    def _enclosing_function(self, node: ast.AST) -> ast.AST | None:
-        # Walk up to find enclosing FunctionDef or AsyncFunctionDef
-        # Simplified: just check if json.loads exists in the same file
-        return None  # We'll do file-level check instead
-
     def finalize(self) -> list[Finding]:
+        """After visiting all nodes, report if LLM calls lack json.loads."""
+        if self.llm_calls_found and not self.has_json_parse:
+            self.findings.append(Finding(
+                severity=Severity.WARNING,
+                file=self.filename, line=1,
+                code_snippet="",
+                message="LLM output may be parsed without json.loads() guard — add try/except",
+                suggestion="Wrap in: try: data = json.loads(response); except json.JSONDecodeError: ..."
+            ))
         return self.findings
 
     def _get_line(self, lineno: int) -> str:
@@ -221,11 +217,14 @@ def check_output_quality(project_path: str) -> CheckResult:
     """Scan project for model output quality issues."""
     findings: list[Finding] = []
     skipped: list[str] = []
-    py_files = _collect_python_files(project_path)
+    py_files = collect_python_files(project_path)
 
     for filepath in py_files:
         try:
-            source = _read_file_safe(filepath)
+            if filepath.endswith('.ipynb'):
+                source = extract_ipynb_cells(filepath)
+            else:
+                source = read_file_safe(filepath)
             if source is None:
                 skipped.append(f"{filepath} (encoding error)")
                 continue
@@ -235,7 +234,7 @@ def check_output_quality(project_path: str) -> CheckResult:
             source_text = "".join(source) + "\n"
             lines = source_text.splitlines(keepends=True)
 
-            tree = _parse_ast_safe(filepath, source_text)
+            tree = parse_ast_safe(filepath, source_text)
             if tree is None:
                 skipped.append(f"{filepath} (syntax error — regex-only pass)")
                 # Fallback: regex scan for common patterns
@@ -270,43 +269,6 @@ def check_output_quality(project_path: str) -> CheckResult:
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
-
-def _collect_python_files(project_path: str) -> list[str]:
-    """Collect up to 1000 .py and .ipynb files."""
-    files = []
-    root = Path(project_path)
-    for ext in ["*.py", "*.ipynb"]:
-        for f in root.rglob(ext):
-            if len(files) >= 1000:
-                break
-            # Skip common virtual env and cache dirs
-            parts = set(f.parts)
-            if parts & {".git", "__pycache__", ".venv", "venv", "env",
-                         "node_modules", ".tox", ".eggs", "checkpoints",
-                         ".ipynb_checkpoints"}:
-                continue
-            files.append(str(f))
-    return files
-
-
-def _read_file_safe(filepath: str) -> list[str] | None:
-    """Read file with encoding fallback."""
-    for enc in ["utf-8", "utf-8-sig", "latin-1", "gbk"]:
-        try:
-            with open(filepath, "r", encoding=enc) as f:
-                return f.readlines()
-        except (UnicodeDecodeError, PermissionError):
-            continue
-    return None
-
-
-def _parse_ast_safe(filepath: str, source: str) -> ast.Module | None:
-    """Parse AST with exception handling."""
-    try:
-        return ast.parse(source, filename=filepath)
-    except SyntaxError:
-        return None
-
 
 def _regex_scan_output(filepath: str, lines: list[str]) -> list[Finding]:
     """Fallback regex scan for output quality issues."""
